@@ -81,7 +81,7 @@ streamlit run app.py
 Terminal 1:
 
 ```powershell
-uvicorn api:app --reload --host 127.0.0.1 --port 8000
+uvicorn api:app --reload --port 8000
 ```
 
 Terminal 2:
@@ -91,12 +91,15 @@ npm install
 npm run dev
 ```
 
-Open the Vite URL printed by npm (normally `http://localhost:5173`). The default `.env.example` sets `VITE_API_BASE_URL=http://localhost:8000`; Vite reads this value at build/dev startup. Restart Vite after changing it.
+Open the Vite URL printed by npm. Set `VITE_API_BASE_URL` in `.env` to the API server address for local development, and restart Vite after changing it.
 
-## Frontend access
+## Live deployment
 
-When running the app locally, open [http://localhost:5173](http://localhost:5173) after starting the Vite development server. This is a local development address and works only on the computer running the server. A public frontend URL has not been configured yet; deploy the frontend to Netlify using the instructions below to obtain one.
+- **Frontend:** [https://ai-powered-youtube-summarizer.netlify.app/](https://ai-powered-youtube-summarizer.netlify.app/)
+- **Backend API:** [https://content-summarizer-api.onrender.com](https://content-summarizer-api.onrender.com)
+- **Health check:** [https://content-summarizer-api.onrender.com/health](https://content-summarizer-api.onrender.com/health)
 
+The backend health check has been verified and returns `{"status":"ok"}`. Its CORS response allows the Netlify origin `https://ai-powered-youtube-summarizer.netlify.app`. The root `netlify.toml` now supplies `VITE_API_BASE_URL=https://content-summarizer-api.onrender.com` to Netlify builds. A new production build and deploy is required for the frontend bundle to use this value. The frontend URL currently returns a `401 Login Redirect`, so public access and browser-based summarization remain unverified.
 ## Environment variables
 
 | Variable | Used by | Description |
@@ -140,24 +143,14 @@ Run the mocked unit tests with `python -m unittest discover -s tests -v`. The ap
 
 ## Deploy the frontend to Netlify
 
-1. Push this project to a Git repository and import it in Netlify as a Vite site.
-2. The included `netlify.toml` sets build command `npm run build`, publish directory `dist`, and SPA fallback routing.
-3. In the Netlify site's environment variables, set `VITE_API_BASE_URL` to the deployed backend origin, without a trailing slash (for example `https://your-api.onrender.com`).
-4. Trigger a new deploy after setting the variable. Vite embeds this public API base URL at build time; never configure `GROQ_API_KEY` in Netlify.
-5. Use the resulting Netlify site origin as the backend's `CORS_ORIGINS` value.
+The site is [ai-powered-youtube-summarizer.netlify.app](https://ai-powered-youtube-summarizer.netlify.app/). Netlify currently requires a team login to access it. In Netlify, open **Project configuration → General → Visitor access → Project visibility** and make the production project public (also disable any separate access gate if configured).
 
+The included `netlify.toml` sets build command `npm run build`, publish directory `dist`, Node.js 22, and SPA fallback routing. The root `netlify.toml` declares `VITE_API_BASE_URL=https://content-summarizer-api.onrender.com` under `[build.environment]`, avoiding a dashboard environment-variable entry. Pushes to the connected Git branch should trigger a new production build; otherwise trigger one from Netlify. Vite embeds the configured value in the frontend bundle during the build. Never configure `GROQ_API_KEY` in Netlify.
 ## Deploy the backend to Render
 
-The included `render.yaml` defines a free Python web service, `uvicorn api:app`, and `/health` health check. Render Free services are suitable for demos but sleep after 15 minutes without traffic, can take about a minute to wake, may restart, and have ephemeral filesystems. Render documents a shared 750 free instance-hour monthly allowance; an idle service does not consume active instance hours. Render web service responses can take up to 100 minutes, but this is an outer ceiling rather than a guarantee. Review the current [Render free instance limits](https://render.com/docs/free) before deploying.
+The deployed API is [https://content-summarizer-api.onrender.com](https://content-summarizer-api.onrender.com), with health check [https://content-summarizer-api.onrender.com/health](https://content-summarizer-api.onrender.com/health). The health check currently returns `{"status":"ok"}`. The existing `render.yaml` defines the free Python web service, `uvicorn api:app --host 0.0.0.0 --port $PORT`, and `/health` health check. Render Free services may sleep after inactivity and have an ephemeral filesystem; see [Render free instance limits](https://render.com/docs/free).
 
-1. Connect the repository in Render and create a Blueprint from `render.yaml` (or create a Python web service manually with build command `pip install -r requirements-api.txt` and start command `uvicorn api:app --host 0.0.0.0 --port $PORT`).
-2. Set `GROQ_API_KEY` as a secret environment value in Render.
-3. Set `CORS_ORIGINS` to your exact Netlify origin, such as `https://your-site.netlify.app`. Add additional origins as a comma-separated list only when needed.
-4. Deploy and confirm `https://your-api.onrender.com/health` returns `{"status":"ok"}`.
-5. Set the Netlify `VITE_API_BASE_URL` to the Render service origin and redeploy the frontend.
-
-No account access or deployment credentials were available during this code change. There are no live production URLs yet; obtain them from the provider after deployment and replace this note.
-
+The Render environment must keep `GROQ_API_KEY` as a secret value and set `CORS_ORIGINS` to `https://ai-powered-youtube-summarizer.netlify.app`. A request with that origin was verified to receive the matching `Access-Control-Allow-Origin` response.
 ## Troubleshooting and known limitations
 
 - **Missing or rejected key:** Set a valid `GROQ_API_KEY` in `.env` locally or as a Render secret. Do not paste it into frontend configuration.
@@ -172,5 +165,3 @@ No account access or deployment credentials were available during this code chan
 ## Security
 
 Never commit `.env`, publish a Groq key in frontend variables, or share logs containing secrets. The browser sends content to the selected backend, and summaries are generated by the Groq service configured on that backend.
-
-

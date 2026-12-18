@@ -4,6 +4,7 @@
 
 [build.environment]
   NODE_VERSION = "22"
+  VITE_API_BASE_URL = "https://content-summarizer-api.onrender.com"
 
 [[redirects]]
   from = "/*"
