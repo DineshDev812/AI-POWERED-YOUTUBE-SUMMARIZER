@@ -2,6 +2,8 @@ import unittest
 import os
 from types import SimpleNamespace
 from unittest.mock import patch
+from requests.exceptions import HTTPError, Timeout
+from youtube_transcript_api._errors import IpBlocked, NoTranscriptFound, TranscriptsDisabled, VideoUnavailable, YouTubeRequestFailed
 
 from backend import SummarizerError, VideoSummarizer, parse_youtube_url, extract_transcript
 
@@ -31,6 +33,60 @@ class VideoUrlTests(unittest.TestCase):
             api.return_value.fetch.return_value = fetched
             text, video_id = extract_transcript("https://youtu.be/dQw4w9WgXcQ")
         self.assertEqual((text, video_id), ("hello hello", "dQw4w9WgXcQ"))
+
+    def test_ip_block_is_not_retried(self):
+        with patch("backend.YouTubeTranscriptApi") as api, patch("backend.time.sleep") as sleep:
+            api.return_value.fetch.side_effect = IpBlocked("dQw4w9WgXcQ")
+            with self.assertRaisesRegex(SummarizerError, "blocking transcript requests"):
+                extract_transcript("https://youtu.be/dQw4w9WgXcQ")
+        api.return_value.fetch.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_missing_captions_are_reported_separately(self):
+        cases = (
+            (TranscriptsDisabled("dQw4w9WgXcQ"), "disabled"),
+            (NoTranscriptFound("dQw4w9WgXcQ", ["en"], []), "No English captions"),
+        )
+        for exception, message in cases:
+            with self.subTest(exception=type(exception).__name__), patch("backend.YouTubeTranscriptApi") as api:
+                api.return_value.fetch.side_effect = exception
+                with self.assertRaisesRegex(SummarizerError, message):
+                    extract_transcript("https://youtu.be/dQw4w9WgXcQ")
+                api.return_value.fetch.assert_called_once()
+
+    def test_unavailable_video_is_reported_separately(self):
+        with patch("backend.YouTubeTranscriptApi") as api:
+            api.return_value.fetch.side_effect = VideoUnavailable("dQw4w9WgXcQ")
+            with self.assertRaisesRegex(SummarizerError, "video is unavailable"):
+                extract_transcript("https://youtu.be/dQw4w9WgXcQ")
+
+    def test_network_timeout_retries_then_succeeds(self):
+        item = type("Caption", (), {"text": "hello"})()
+        fetched = type("Transcript", (), {"__iter__": lambda self: iter([item])})()
+        with patch("backend.YouTubeTranscriptApi") as api, patch("backend.time.sleep") as sleep:
+            api.return_value.fetch.side_effect = [Timeout("temporary"), fetched]
+            text, video_id = extract_transcript("https://youtu.be/dQw4w9WgXcQ")
+        self.assertEqual((text, video_id), ("hello", "dQw4w9WgXcQ"))
+        self.assertEqual(api.return_value.fetch.call_count, 2)
+        sleep.assert_called_once_with(0.5)
+
+    def test_server_error_retries_but_rate_limit_does_not(self):
+        item = type("Caption", (), {"text": "hello"})()
+        fetched = type("Transcript", (), {"__iter__": lambda self: iter([item])})()
+        unavailable = YouTubeRequestFailed("dQw4w9WgXcQ", HTTPError("503 Server Error"))
+        with patch("backend.YouTubeTranscriptApi") as api, patch("backend.time.sleep") as sleep:
+            api.return_value.fetch.side_effect = [unavailable, fetched]
+            extract_transcript("https://youtu.be/dQw4w9WgXcQ")
+        self.assertEqual(api.return_value.fetch.call_count, 2)
+        sleep.assert_called_once_with(0.5)
+
+        limited = YouTubeRequestFailed("dQw4w9WgXcQ", HTTPError("429 Too Many Requests"))
+        with patch("backend.YouTubeTranscriptApi") as api, patch("backend.time.sleep") as sleep:
+            api.return_value.fetch.side_effect = limited
+            with self.assertRaisesRegex(SummarizerError, "rate-limiting"):
+                extract_transcript("https://youtu.be/dQw4w9WgXcQ")
+        api.return_value.fetch.assert_called_once()
+        sleep.assert_not_called()
 
 
 class ChunkingTests(unittest.TestCase):

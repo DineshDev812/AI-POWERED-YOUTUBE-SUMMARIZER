@@ -113,7 +113,7 @@ The backend health check has been verified and returns `{"status":"ok"}`. Its CO
 
 ### YouTube
 
-The API validates and extracts the 11-character video ID from supported YouTube URL forms, retrieves English captions, and passes transcript text to Groq. Long input is split into bounded pieces, summarized, then combined into a final response with main topics, important points, insights, and takeaways. Videos with no English captions cannot be summarized.
+The API validates and extracts the 11-character video ID from supported YouTube URL forms, retrieves English captions, and passes transcript text to Groq. Long input is split into bounded pieces, summarized, then combined into a final response with main topics, important points, insights, and takeaways. Videos with no English captions cannot be summarized. Render/cloud IP addresses may be blocked by YouTube; the API reports that separately and does not retry blocked requests. It retries network timeouts and explicit server-side 5xx responses at most twice with short delays.
 
 ### PDF
 
@@ -155,7 +155,7 @@ The Render environment must keep `GROQ_API_KEY` as a secret value and set `CORS_
 
 - **Missing or rejected key:** Set a valid `GROQ_API_KEY` in `.env` locally or as a Render secret. Do not paste it into frontend configuration.
 - **Groq rate limit or network error:** Wait and retry; free/developer limits depend on the account and selected model.
-- **No captions:** The selected video must have English captions accessible to the transcript service. YouTube can block transcript requests from some hosting IP ranges.
+- **No captions:** The selected video must have English captions accessible to the transcript service. The deployed Render service can be blocked because YouTube restricts requests from cloud-provider IP ranges. The app reports `RequestBlocked`/`IpBlocked` without retrying or bypassing the restriction. Restoring transcript access may require deploying from an IP/provider YouTube permits; a package update alone cannot change the Render egress IP.
 - **CORS error:** The browser origin must exactly match an entry in backend `CORS_ORIGINS`, including scheme and hostname.
 - **Frontend cannot connect:** Confirm `VITE_API_BASE_URL` is the deployed backend origin and rebuild/redeploy after changing it.
 - **First backend request is slow:** Render Free sleeps after 15 idle minutes and waking can take about a minute.

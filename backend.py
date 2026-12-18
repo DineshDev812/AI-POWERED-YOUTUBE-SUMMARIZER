@@ -2,22 +2,31 @@
 
 import os
 import re
+import time
 from urllib.parse import urlparse, parse_qs
 
 from dotenv import load_dotenv
 from groq import Groq
 from groq import APIConnectionError, APITimeoutError, AuthenticationError, RateLimitError
+from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout as RequestsTimeout
 from youtube_transcript_api import YouTubeTranscriptApi
-from youtube_transcript_api._errors import (  # stable public exceptions
+from youtube_transcript_api._errors import (
+    CouldNotRetrieveTranscript,
+    IpBlocked,
     NoTranscriptFound,
+    RequestBlocked,
     TranscriptsDisabled,
+    YouTubeRequestFailed,
     VideoUnavailable,
+    VideoUnplayable,
 )
 
 load_dotenv()
 
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 CHUNK_CHARS = 14_000
+TRANSCRIPT_MAX_ATTEMPTS = 3
+TRANSCRIPT_RETRY_DELAYS = (0.5, 1.5)
 SUMMARY_INSTRUCTIONS = (
     "Create a useful, accurate summary with clear headings for Main topics, "
     "Important points, Key insights, and Final takeaways. Do not invent facts. "
@@ -52,23 +61,46 @@ def parse_youtube_url(url: str) -> str:
 
 def extract_transcript(url: str):
     video_id = parse_youtube_url(url)
-    try:
-        fetched = YouTubeTranscriptApi().fetch(video_id, languages=["en", "en-US", "en-GB"])
-        text = " ".join(item.text for item in fetched if item.text).strip()
-        if not text:
-            raise SummarizerError("This video has captions, but the transcript is empty.")
-        return text, video_id
-    except SummarizerError:
-        raise
-    except (TranscriptsDisabled, NoTranscriptFound):
-        raise SummarizerError("No English captions are available for this video.") from None
-    except VideoUnavailable:
-        raise SummarizerError("This video is unavailable or cannot be accessed.") from None
-    except Exception as exc:
-        # Avoid leaking request internals, cookies, or other provider details.
-        if "ipblocked" in type(exc).__name__.lower():
-            raise SummarizerError("YouTube temporarily blocked transcript access. Please try again later.") from None
-        raise SummarizerError("Could not retrieve captions. Check the video URL and try again.") from None
+    for attempt in range(TRANSCRIPT_MAX_ATTEMPTS):
+        try:
+            fetched = YouTubeTranscriptApi().fetch(video_id, languages=["en", "en-US", "en-GB"])
+            text = " ".join(item.text for item in fetched if item.text).strip()
+            if not text:
+                raise SummarizerError("This video has captions, but the transcript is empty.")
+            return text, video_id
+        except SummarizerError:
+            raise
+        except (IpBlocked, RequestBlocked):
+            # Repeating from the same Render egress address will not clear an IP block.
+            raise SummarizerError("YouTube is blocking transcript requests from this server's IP address. Try again later or use a different deployment region/provider.") from None
+        except TranscriptsDisabled:
+            raise SummarizerError("Captions are disabled for this video.") from None
+        except NoTranscriptFound:
+            raise SummarizerError("No English captions are available for this video.") from None
+        except (VideoUnavailable, VideoUnplayable):
+            raise SummarizerError("This video is unavailable or cannot be accessed.") from None
+        except YouTubeRequestFailed as exc:
+            # The library wraps HTTP failures as text; retry only explicit transient 5xx responses.
+            status_match = re.search(r"\b(\d{3})\b", getattr(exc, "reason", ""))
+            status = int(status_match.group(1)) if status_match else None
+            if (status == 408 or (status is not None and status >= 500)) and attempt < TRANSCRIPT_MAX_ATTEMPTS - 1:
+                time.sleep(TRANSCRIPT_RETRY_DELAYS[attempt])
+                continue
+            if status == 429:
+                raise SummarizerError("YouTube is rate-limiting transcript requests. Please wait before trying again.") from None
+            if status == 408 or (status is not None and status >= 500):
+                raise SummarizerError("YouTube's transcript service is temporarily unavailable. Please try again later.") from None
+            raise SummarizerError("YouTube could not provide this transcript. It may be disabled or unavailable.") from None
+        except (RequestsConnectionError, RequestsTimeout, TimeoutError):
+            if attempt < TRANSCRIPT_MAX_ATTEMPTS - 1:
+                time.sleep(TRANSCRIPT_RETRY_DELAYS[attempt])
+                continue
+            raise SummarizerError("A network error prevented transcript retrieval. Please try again later.") from None
+        except CouldNotRetrieveTranscript:
+            raise SummarizerError("YouTube could not provide this transcript. It may be disabled or unavailable.") from None
+        except Exception:
+            # Do not expose request internals, cookies, or provider details to callers.
+            raise SummarizerError("An unexpected error prevented transcript retrieval. Please try again later.") from None
 
 
 class VideoSummarizer:

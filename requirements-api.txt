@@ -1,5 +1,5 @@
 PyPDF2>=3.0.1,<4
-youtube-transcript-api>=1.2,<2
+youtube-transcript-api>=1.2.6,<2
 groq>=0.31,<1
 python-dotenv>=1.0,<2
 fastapi>=0.115,<1
