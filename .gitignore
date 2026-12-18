@@ -1,4 +1,11 @@
 .env
-__pycache__/
-*.pyc
+.env.*
+!.env.example
+.venv/
+venv/
+node_modules/
+dist/
 .vscode/
+__pycache__/
+**/__pycache__/
+*.py[cod]

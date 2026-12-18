@@ -1,43 +1,143 @@
+"""Shared transcript and Groq summarization services."""
+
+import os
+import re
+from urllib.parse import urlparse, parse_qs
+
+from dotenv import load_dotenv
 from groq import Groq
+from groq import APIConnectionError, APITimeoutError, AuthenticationError, RateLimitError
 from youtube_transcript_api import YouTubeTranscriptApi
+from youtube_transcript_api._errors import (  # stable public exceptions
+    NoTranscriptFound,
+    TranscriptsDisabled,
+    VideoUnavailable,
+)
+
+load_dotenv()
+
+MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+CHUNK_CHARS = 14_000
+SUMMARY_INSTRUCTIONS = (
+    "Create a useful, accurate summary with clear headings for Main topics, "
+    "Important points, Key insights, and Final takeaways. Do not invent facts. "
+    "Keep the final summary concise and easy to scan."
+)
+
+
+class SummarizerError(Exception):
+    """An actionable error safe to show to an application user."""
+
+
+def parse_youtube_url(url: str) -> str:
+    try:
+        parsed = urlparse(url.strip())
+        host = (parsed.hostname or "").lower()
+        video_id = None
+        if host in {"youtu.be", "www.youtu.be"}:
+            video_id = parsed.path.strip("/").split("/")[0]
+        elif host == "youtube.com" or host.endswith(".youtube.com"):
+            if parsed.path == "/watch":
+                video_id = parse_qs(parsed.query).get("v", [None])[0]
+            else:
+                parts = parsed.path.strip("/").split("/")
+                if len(parts) > 1 and parts[0] in {"shorts", "embed", "live", "v"}:
+                    video_id = parts[1]
+        if video_id and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            return video_id
+    except (ValueError, AttributeError):
+        pass
+    raise SummarizerError("Enter a valid YouTube video URL.")
+
+
+def extract_transcript(url: str):
+    video_id = parse_youtube_url(url)
+    try:
+        fetched = YouTubeTranscriptApi().fetch(video_id, languages=["en", "en-US", "en-GB"])
+        text = " ".join(item.text for item in fetched if item.text).strip()
+        if not text:
+            raise SummarizerError("This video has captions, but the transcript is empty.")
+        return text, video_id
+    except SummarizerError:
+        raise
+    except (TranscriptsDisabled, NoTranscriptFound):
+        raise SummarizerError("No English captions are available for this video.") from None
+    except VideoUnavailable:
+        raise SummarizerError("This video is unavailable or cannot be accessed.") from None
+    except Exception as exc:
+        # Avoid leaking request internals, cookies, or other provider details.
+        if "ipblocked" in type(exc).__name__.lower():
+            raise SummarizerError("YouTube temporarily blocked transcript access. Please try again later.") from None
+        raise SummarizerError("Could not retrieve captions. Check the video URL and try again.") from None
+
 
 class VideoSummarizer:
-    def __init__(self, api_key):
-        self.client = Groq(api_key=api_key)
-        self.prompt = """You are a professional YouTube video summarizer. Please analyze 
-        the provided transcript and create a comprehensive summary with the following:
-        1. Main topics covered
-        2. Key points and insights
-        3. Important takeaways
-        
-        Present the summary in a clear, organized manner within 250 words."""
+    def __init__(self, api_key=None):
+        api_key = api_key or os.getenv("GROQ_API_KEY")
+        if not api_key:
+            raise SummarizerError("Groq API key is missing. Set GROQ_API_KEY in your environment.")
+        self.client = Groq(api_key=api_key, timeout=90.0, max_retries=2)
 
     def extract_transcript(self, yt_url):
+        return extract_transcript(yt_url)
+
+    def _summarize_chunk(self, text, instructions=SUMMARY_INSTRUCTIONS):
         try:
-            video_id = yt_url.split("=")[1]
-            transcript_text = YouTubeTranscriptApi.get_transcript(video_id)
-            transcript = " ".join(item["text"] for item in transcript_text)
-            return transcript, video_id
-        except Exception as e:
-            raise Exception("Error: Please ensure the video has English subtitles available")
+            result = self.client.chat.completions.create(
+                model=MODEL,
+                messages=[
+                    {"role": "system", "content": instructions},
+                    {"role": "user", "content": text},
+                ],
+                temperature=0.2,
+                max_tokens=1800,
+            )
+            answer = result.choices[0].message.content if result.choices else None
+            if not answer or not answer.strip():
+                raise SummarizerError("The AI service returned an empty summary. Please try again.")
+            return answer.strip()
+        except SummarizerError:
+            raise
+        except AuthenticationError:
+            raise SummarizerError("Groq rejected the API key. Check GROQ_API_KEY.") from None
+        except RateLimitError:
+            raise SummarizerError("Groq rate limit reached. Please wait a moment and try again.") from None
+        except (APIConnectionError, APITimeoutError, TimeoutError):
+            raise SummarizerError("Could not reach Groq in time. Please try again.") from None
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            if status == 401:
+                raise SummarizerError("Groq rejected the API key. Check GROQ_API_KEY.") from None
+            if status == 429:
+                raise SummarizerError("Groq rate limit reached. Please wait a moment and try again.") from None
+            raise SummarizerError("Groq could not generate a summary. Check your model configuration and try again.") from None
+
+    @staticmethod
+    def _chunks(text):
+        text = text.strip()
+        if not text:
+            raise SummarizerError("There is no readable text to summarize.")
+        chunks = []
+        while len(text) > CHUNK_CHARS:
+            split = text.rfind(" ", 0, CHUNK_CHARS)
+            if split < CHUNK_CHARS // 2:
+                split = CHUNK_CHARS
+            chunks.append(text[:split])
+            text = text[split:].lstrip()
+        if text:
+            chunks.append(text)
+        return chunks
 
     def generate_summary(self, transcript_text):
-        try:
-            chat_completion = self.client.chat.completions.create(
-                messages=[
-                    {
-                        "role": "system",
-                        "content": self.prompt
-                    },
-                    {
-                        "role": "user",
-                        "content": transcript_text
-                    }
-                ],
-                model="llama-3.1-8b-instant",
-                temperature=0.3,
-                max_tokens=7000
+        chunks = self._chunks(transcript_text)
+        if len(chunks) == 1:
+            return self._summarize_chunk(chunks[0])
+        partials = [self._summarize_chunk(chunk, "Summarize this section faithfully, retaining key facts and insights.") for chunk in chunks]
+        combined = "\n\n".join(partials)
+        # Hierarchical reduction also handles very long documents with many chunks.
+        while len(combined) > CHUNK_CHARS:
+            combined = "\n\n".join(
+                self._summarize_chunk(chunk, "Combine these section summaries without losing important details.")
+                for chunk in self._chunks(combined)
             )
-            return chat_completion.choices[0].message.content
-        except Exception as e:
-            raise Exception(f"Error generating summary: {str(e)}")
+        return self._summarize_chunk(combined)

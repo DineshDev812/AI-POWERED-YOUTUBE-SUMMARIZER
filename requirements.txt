@@ -1,4 +1,2 @@
-streamlit==1.31.0
-PyPDF2==3.0.1
-youtube-transcript-api==0.6.1
-groq==0.4.1
+-r requirements-api.txt
+streamlit>=1.40,<2

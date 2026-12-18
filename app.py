@@ -1,8 +1,14 @@
 import streamlit as st
-from backend import VideoSummarizer
+from backend import VideoSummarizer, SummarizerError
 import PyPDF2
 import io
 import os
+import json
+import html
+import streamlit.components.v1 as components
+
+from dotenv import load_dotenv
+load_dotenv()
 
 # Page configuration
 st.set_page_config(
@@ -45,6 +51,7 @@ st.markdown("""
         font-size: 1rem;
         color: #000;
         margin-top: 1rem;
+        white-space: pre-wrap;
     }
     .sidebar .sidebar-content {
         background-color: #ffffff;
@@ -63,6 +70,8 @@ if 'pdf_summary' not in st.session_state:
     st.session_state.pdf_summary = None
 if 'active_tab' not in st.session_state:
     st.session_state.active_tab = "YouTube"
+if 'youtube_video_id' not in st.session_state:
+    st.session_state.youtube_video_id = None
 
 # Sidebar
 with st.sidebar:
@@ -82,7 +91,25 @@ with st.sidebar:
     st.markdown("</div>", unsafe_allow_html=True)
 
 # Initialize summarizer
-summarizer = VideoSummarizer(api_key=os.getenv("GROQ_API_KEY"))
+def get_summarizer():
+    return VideoSummarizer(api_key=os.getenv("GROQ_API_KEY"))
+
+
+def copy_button(summary, key):
+    # Clipboard access must happen from the user's browser; this small component
+    # keeps the existing button label and uses the real generated summary.
+    payload = json.dumps(summary).replace("<", "\\u003c")
+    button_id = f"copy-{key}"
+    components.html(f"""<button id="{button_id}" style="border:0;border-radius:8px;padding:.55rem 1rem;background:#d90429;color:white;cursor:pointer">📋 Copy Summary</button>
+    <script>
+    const summaryText = {payload};
+    const button = document.getElementById("{button_id}");
+    button.addEventListener("click", async () => {{
+      try {{ await navigator.clipboard.writeText(summaryText); button.textContent = "✅ Copied!";
+        setTimeout(() => button.textContent = "📋 Copy Summary", 1800);
+      }} catch {{ button.textContent = "Clipboard unavailable"; }}
+    }});
+    </script>""", height=48)
 
 # Main content
 if selected_option == "YouTube":
@@ -97,25 +124,28 @@ if selected_option == "YouTube":
     if youtube_link and submit_button:
         try:
             with st.spinner("Processing video..."):
+                summarizer = get_summarizer()
                 transcript, video_id = summarizer.extract_transcript(youtube_link)
                 summary = summarizer.generate_summary(transcript)
                 st.session_state.youtube_summary = summary
+                st.session_state.youtube_video_id = video_id
                 
                 # Display thumbnail
-                st.image(f"http://img.youtube.com/vi/{video_id}/maxresdefault.jpg", 
-                        use_column_width=True)
-        except Exception as e:
+        except SummarizerError as e:
             st.error(f"❌ {str(e)}")
+        except Exception:
+            st.error("❌ Something went wrong while processing this video. Please try again.")
+
+    if st.session_state.youtube_video_id:
+        st.image(f"https://img.youtube.com/vi/{st.session_state.youtube_video_id}/maxresdefault.jpg", use_container_width=True)
             
     # Display YouTube summary if available
     if st.session_state.youtube_summary:
         st.markdown("### 📝 Summary")
-        st.markdown(f"<div class='summary-box'>{st.session_state.youtube_summary}</div>", 
+        st.markdown(f"<div class='summary-box'>{html.escape(st.session_state.youtube_summary)}</div>",
                   unsafe_allow_html=True)
         
-        # Copy button
-        if st.button("📋 Copy Summary"):
-            st.success("Summary copied to clipboard!")
+        copy_button(st.session_state.youtube_summary, "youtube")
 
 else:  # PDF Option
     st.markdown("<div class='title'>📄 PDF Summarizer</div>", unsafe_allow_html=True)
@@ -126,29 +156,31 @@ else:  # PDF Option
             try:
                 with st.spinner("Processing PDF..."):
                     # Read PDF content
-                    pdf_reader = PyPDF2.PdfReader(uploaded_file)
-                    text = ""
-                    for page in pdf_reader.pages:
-                        text += page.extract_text()
+                    pdf_reader = PyPDF2.PdfReader(io.BytesIO(uploaded_file.getvalue()), strict=True)
+                    if pdf_reader.is_encrypted:
+                        raise ValueError("Password-protected PDFs are not supported.")
+                    text = "\n".join(page.extract_text() or "" for page in pdf_reader.pages).strip()
+                    if not text:
+                        raise ValueError("No selectable text found. Scanned PDFs need OCR and are not supported yet.")
                     
                     # Generate summary
-                    summary = summarizer.generate_summary(text)
+                    summary = get_summarizer().generate_summary(text)
                     st.session_state.pdf_summary = summary
                     
                     # Display PDF info
                     st.info(f"PDF processed: {uploaded_file.name} ({len(pdf_reader.pages)} pages)")
-            except Exception as e:
+            except (SummarizerError, ValueError) as e:
                 st.error(f"❌ Error processing PDF: {str(e)}")
+            except Exception:
+                st.error("❌ The PDF is corrupted or could not be read.")
                 
     # Display PDF summary if available
     if st.session_state.pdf_summary:
         st.markdown("### 📝 Summary")
-        st.markdown(f"<div class='summary-box'>{st.session_state.pdf_summary}</div>", 
+        st.markdown(f"<div class='summary-box'>{html.escape(st.session_state.pdf_summary)}</div>",
                   unsafe_allow_html=True)
         
-        # Copy button
-        if st.button("📋 Copy Summary"):
-            st.success("Summary copied to clipboard!")
+        copy_button(st.session_state.pdf_summary, "pdf")
 
 # Footer
 st.markdown("""
